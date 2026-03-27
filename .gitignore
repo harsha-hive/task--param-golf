@@ -1,0 +1,12 @@
+run.log
+run_eval.log
+results.tsv
+__pycache__/
+*.pyc
+.env
+data/datasets/
+data/tokenizers/
+*.bin
+*.ptz
+*.npz
+logs/
