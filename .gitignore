@@ -4,8 +4,7 @@ results.tsv
 __pycache__/
 *.pyc
 .env
-data/datasets/
-data/tokenizers/
+data/
 *.bin
 *.ptz
 *.npz
