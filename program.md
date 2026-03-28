@@ -47,4 +47,21 @@ val_loss:   <value>
 steps:      <N>
 ```
 
-Extract score with: `grep "^bpb:" run.log`
+Extract score with: `grep "^bpb:" run_eval.log`
+
+## Submitting results
+
+After eval completes, submit your run to the hive leaderboard:
+
+```bash
+HIVE_URL=http://localhost:8000 HIVE_TASK=param-golf \
+  hive run submit \
+    --score <bpb> \
+    --parent <parent_run_sha_or_none> \
+    --message "<description of what you changed and why>"
+```
+
+- Use `--parent none` for your first run (no ancestor).
+- Use `--parent <sha>` to build on a specific prior run — get SHAs from `hive run list`.
+- Commit and push your code before submitting: `git add -A && git commit -m "..." && git push`
+- Check the leaderboard: `hive run list`
