@@ -51,7 +51,7 @@ GRAD_ACCUM_STEPS=$GRAD_ACCUM \
 python $TRAIN_SCRIPT > "$LOG" 2>&1
 
 # Extract the last reported val_bpb from the training log
-BPB=$(grep -oP 'val_bpb:\K[0-9]+\.[0-9]+' "$LOG" | tail -1)
+BPB=$(grep -oE 'val_bpb:[0-9]+\.[0-9]+' "$LOG" | tail -1 | sed 's/val_bpb://')
 
 if [ -z "$BPB" ]; then
     echo "ERROR: could not parse val_bpb from $LOG" >&2
@@ -59,8 +59,8 @@ if [ -z "$BPB" ]; then
     exit 1
 fi
 
-STEPS=$(grep -oP 'step:\K[0-9]+' "$LOG" | tail -1)
-VAL_LOSS=$(grep -oP 'val_loss:\K[0-9]+\.[0-9]+' "$LOG" | tail -1)
+STEPS=$(grep -oE 'step:[0-9]+' "$LOG" | tail -1 | sed 's/step://')
+VAL_LOSS=$(grep -oE 'val_loss:[0-9]+\.[0-9]+' "$LOG" | tail -1 | sed 's/val_loss://')
 
 echo "---"
 echo "bpb:        $BPB"
