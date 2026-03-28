@@ -369,16 +369,16 @@ class CausalSelfAttention(nn.Module):
 
 
 class MLP(nn.Module):
-    # Baseline MLP uses relu^2 instead of GELU/SiLU. It is cheap and works well in this setup.
+    # SwiGLU MLP. The hidden dimension is scaled to keep parameter count similar to the baseline.
     def __init__(self, dim: int, mlp_mult: int):
         super().__init__()
-        hidden = dim * mlp_mult
-        self.fc = CastedLinear(dim, hidden)
-        self.proj = CastedLinear(hidden, dim)
+        hidden_dim = int(dim * mlp_mult * 2 / 3)
+        self.gate_proj = CastedLinear(dim, hidden_dim)
+        self.up_proj = CastedLinear(dim, hidden_dim)
+        self.down_proj = CastedLinear(hidden_dim, dim)
 
     def __call__(self, x: mx.array, qat_enabled: mx.array) -> mx.array:
-        x = nn.relu(self.fc(x, qat_enabled))
-        return self.proj(x * x, qat_enabled)
+        return self.down_proj(nn.silu(self.gate_proj(x, qat_enabled)) * self.up_proj(x, qat_enabled), qat_enabled)
 
 
 class Block(nn.Module):
@@ -439,7 +439,7 @@ class GPT(nn.Module):
 
         for b in self.blocks:
             b.attn.proj.weight = mx.zeros_like(b.attn.proj.weight)
-            b.mlp.proj.weight = mx.zeros_like(b.mlp.proj.weight)
+            b.mlp.down_proj.weight = mx.zeros_like(b.mlp.down_proj.weight)
         self.tok_emb.weight = (
             mx.random.normal(self.tok_emb.weight.shape, dtype=mx.float32) * tied_embed_init_std
         ).astype(COMPUTE_DTYPE)
