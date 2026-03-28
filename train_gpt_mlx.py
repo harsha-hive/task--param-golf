@@ -277,13 +277,43 @@ class TokenLoader:
 # MODEL BLOCKS
 # ==============================================================================
 
+_QAT_BITS = 6
+
+def quantize_ste(w: mx.array) -> mx.array:
+    """Per-row int-k quantization with straight-through estimator."""
+    if w.ndim != 2:
+        return w
+
+    q_max = 2**(_QAT_BITS - 1) - 1
+    w_f32 = w.astype(mx.float32)
+
+    scales = mx.max(mx.abs(w_f32), axis=1, keepdims=True) / q_max
+    scales = mx.maximum(scales, 1e-9)
+
+    w_quant = mx.round(w_f32 / scales)
+    w_quant_clipped = mx.clip(w_quant, -q_max, q_max)
+    w_dequant = (w_quant_clipped * scales).astype(w.dtype)
+    return w + mx.stop_gradient(w_dequant - w)
+
+
+class QATEmbedding(nn.Module):
+    def __init__(self, num_embeddings: int, embedding_dim: int):
+        super().__init__()
+        self.weight = mx.zeros((num_embeddings, embedding_dim))
+
+    def __call__(self, x: mx.array, qat_enabled: mx.array) -> mx.array:
+        weight = mx.where(qat_enabled, quantize_ste(self.weight), self.weight)
+        return weight[x]
+
+
 class CastedLinear(nn.Module):
     def __init__(self, in_dim: int, out_dim: int):
         super().__init__()
         self.weight = nn.Linear(in_dim, out_dim, bias=False).weight.astype(mx.float32)
 
-    def __call__(self, x: mx.array) -> mx.array:
-        return x @ self.weight.astype(x.dtype).T
+    def __call__(self, x: mx.array, qat_enabled: mx.array) -> mx.array:
+        weight = mx.where(qat_enabled, quantize_ste(self.weight), self.weight)
+        return x @ weight.astype(x.dtype).T
 
 
 class RMSNormNoWeight(nn.Module):
@@ -324,18 +354,18 @@ class CausalSelfAttention(nn.Module):
         self.rope = nn.RoPE(self.head_dim, traditional=False, base=rope_base)
         self.scale = self.head_dim ** -0.5
 
-    def __call__(self, x: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, qat_enabled: mx.array) -> mx.array:
         bsz, seqlen, dim = x.shape
-        q = self.c_q(x).reshape(bsz, seqlen, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
-        k = self.c_k(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
-        v = self.c_v(x).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+        q = self.c_q(x, qat_enabled).reshape(bsz, seqlen, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
+        k = self.c_k(x, qat_enabled).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+        v = self.c_v(x, qat_enabled).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
 
         q = self.rope(rms_norm(q).astype(COMPUTE_DTYPE))
         k = self.rope(rms_norm(k).astype(COMPUTE_DTYPE))
         q = q * self.q_gain.astype(q.dtype)[None, :, None, None]
         y = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask="causal")
         y = y.transpose(0, 2, 1, 3).reshape(bsz, seqlen, dim)
-        return self.proj(y)
+        return self.proj(y, qat_enabled)
 
 
 class MLP(nn.Module):
@@ -346,9 +376,9 @@ class MLP(nn.Module):
         self.fc = CastedLinear(dim, hidden)
         self.proj = CastedLinear(hidden, dim)
 
-    def __call__(self, x: mx.array) -> mx.array:
-        x = nn.relu(self.fc(x))
-        return self.proj(x * x)
+    def __call__(self, x: mx.array, qat_enabled: mx.array) -> mx.array:
+        x = nn.relu(self.fc(x, qat_enabled))
+        return self.proj(x * x, qat_enabled)
 
 
 class Block(nn.Module):
@@ -370,12 +400,12 @@ class Block(nn.Module):
         self.mlp_scale = mx.ones((dim,), dtype=mx.float32)
         self.resid_mix = mx.array(np.stack((np.ones((dim,), dtype=np.float32), np.zeros((dim,), dtype=np.float32))))
 
-    def __call__(self, x: mx.array, x0: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, x0: mx.array, qat_enabled: mx.array) -> mx.array:
         mix = self.resid_mix.astype(x.dtype)
         x = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
-        attn_out = self.attn(self.attn_norm(x))
+        attn_out = self.attn(self.attn_norm(x), qat_enabled)
         x = x + self.attn_scale.astype(x.dtype)[None, None, :] * attn_out
-        x = x + self.mlp_scale.astype(x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x))
+        x = x + self.mlp_scale.astype(x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x), qat_enabled)
         return x
 
 
@@ -392,8 +422,9 @@ class GPT(nn.Module):
             raise ValueError(f"logit_softcap must be positive, got {logit_softcap}")
         self.logit_chunk_tokens = logit_chunk_tokens
         self.logit_softcap = logit_softcap
+        self.qat_enabled = mx.array(False)
 
-        self.tok_emb = nn.Embedding(vocab_size, dim)
+        self.tok_emb = QATEmbedding(vocab_size, dim)
         self.num_encoder_layers = num_layers // 2
         self.num_decoder_layers = num_layers - self.num_encoder_layers
         self.num_skip_weights = min(self.num_encoder_layers, self.num_decoder_layers)
@@ -403,7 +434,7 @@ class GPT(nn.Module):
             for i in range(num_layers)
         ]
         self.final_norm = RMSNormNoWeight()
-        self.lm_head = nn.Linear(dim, vocab_size, bias=False)
+        self.lm_head = CastedLinear(dim, vocab_size)
         self.lm_head.weight = self.tok_emb.weight
 
         for b in self.blocks:
@@ -418,12 +449,12 @@ class GPT(nn.Module):
         return c * mx.tanh(logits / c)
 
     def __call__(self, input_ids: mx.array) -> mx.array:
-        x = rms_norm(self.tok_emb(input_ids).astype(COMPUTE_DTYPE))
+        x = rms_norm(self.tok_emb(input_ids, self.qat_enabled).astype(COMPUTE_DTYPE))
         x0 = x
         skips: list[mx.array] = []
 
         for i in range(self.num_encoder_layers):
-            x = self.blocks[i](x, x0)
+            x = self.blocks[i](x, x0, self.qat_enabled)
             skips.append(x)
         for i in range(self.num_decoder_layers):
             # Odd layer counts have one more decoder block than encoder block. The baseline only
@@ -431,7 +462,7 @@ class GPT(nn.Module):
             # without an added skip.
             if skips:
                 x = x + self.skip_weights[i].astype(x.dtype)[None, None, :] * skips.pop()
-            x = self.blocks[self.num_encoder_layers + i](x, x0)
+            x = self.blocks[self.num_encoder_layers + i](x, x0, self.qat_enabled)
         return self.final_norm(x)
 
     def loss(self, input_ids: mx.array, target_ids: mx.array) -> mx.array:
@@ -440,7 +471,7 @@ class GPT(nn.Module):
         x = self(input_ids).reshape(-1, self.tok_emb.weight.shape[1])
         y = target_ids.reshape(-1)
         if self.logit_chunk_tokens <= 0 or x.shape[0] <= self.logit_chunk_tokens:
-            logits_proj = self.lm_head(x)
+            logits_proj = self.lm_head(x, self.qat_enabled)
             logits = self.softcap(logits_proj)
             return nn.losses.cross_entropy(logits.astype(mx.float32), y, reduction="mean")
 
@@ -448,7 +479,7 @@ class GPT(nn.Module):
         n = int(x.shape[0])
         for s in range(0, n, self.logit_chunk_tokens):
             e = min(s + self.logit_chunk_tokens, n)
-            logits_proj = self.lm_head(x[s:e])
+            logits_proj = self.lm_head(x[s:e], self.qat_enabled)
             logits = self.softcap(logits_proj)
             loss_sum = loss_sum + nn.losses.cross_entropy(logits.astype(mx.float32), y[s:e], reduction="sum")
         return loss_sum / float(n)
@@ -1003,6 +1034,13 @@ def main() -> None:
     t0 = time.perf_counter()
     step = 0
     while True:
+        warmdown_start = max(args.iterations - args.warmdown_iters, 0)
+        qat_is_on = args.warmdown_iters > 0 and step >= warmdown_start
+        if model.qat_enabled.item() != qat_is_on:
+            model.qat_enabled = mx.array(qat_is_on)
+            if qat_is_on:
+                log(f"QAT enabled at step:{step}")
+
         last_step = step == args.iterations or (stop_after_step is not None and step >= stop_after_step)
         if last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0):
             train_time_ms += 1000.0 * (time.perf_counter() - t0)
